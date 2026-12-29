@@ -185,6 +185,12 @@ object Constantin extends ConstantinParams {
        |  }
        |  return constantinMap["${constName}"];
        |}
+       |#ifdef GSIM
+       |// GSIM calls the extmodule by defname and passes its output by reference.
+       |void ${getModuleName(constName)}(uint64_t &value) {
+       |  value = ${getdpicFunc(constName)}();
+       |}
+       |#endif
        |""".stripMargin
   }
 

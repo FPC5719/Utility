@@ -170,13 +170,9 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
       val cnt = RegInit(0.U(64.W))
       cnt := cnt + 1.U
       if (ChiselDB.isGSIM) {
-        val columns = get_columns(data, "")
-        val writer = Module(new GsimTableWriteHelper(tableName, site, columns.size))
-        writer.io.clock := clock
-        writer.io.reset := reset
-        writer.io.en := en
-        writer.io.stamp := cnt
-        writer.io.data.zip(columns).foreach { case (port, column) => port := column.value }
+        GsimTableWriteHelper.log(data, en, cnt, clock, reset) { columns =>
+          Module(new GsimTableWriteHelper(tableName, site, columns)).io
+        }
       } else {
         val writer = Module(new TableWriteHelper[T](tableName, hw, site))
         writer.io.clock := clock
@@ -199,17 +195,30 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
 }
 
 // GSIM passes the site parameter first and one uint64_t argument per column.
-private class GsimTableWriteHelper(tableName: String, site: String, columns: Int)
-    extends BlackBox(Map("site" -> StringParam(site))) {
-  val io = IO(new Bundle {
-    val clock = Input(Clock())
-    val reset = Input(Reset())
-    val en = Input(Bool())
-    val stamp = Input(UInt(64.W))
-    val data = Input(Vec(columns, UInt(64.W)))
-  })
+private class GsimTableWriteIO(columns: Int) extends Bundle {
+  val clock = Input(Clock())
+  val reset = Input(Reset())
+  val en = Input(Bool())
+  val stamp = Input(UInt(64.W))
+  val data = Input(Vec(columns, UInt(64.W)))
+}
 
+private class GsimTableWriteHelper(tableName: String, site: String, columns: Int)
+    extends FixedIOExtModule(new GsimTableWriteIO(columns), Map("site" -> StringParam(site))) {
   override def desiredName: String = s"${tableName}Writer"
+}
+
+private object GsimTableWriteHelper extends HasTableUtils {
+  // Ordinary and choice-selected writers must both match the column order and widths in Table.genCpp.
+  def log(data: Record, en: Bool, stamp: UInt, clock: Clock, reset: Reset)(makeWriter: Int => GsimTableWriteIO): Unit = {
+    val columns = get_columns(data, "")
+    val writer = makeWriter(columns.size)
+    writer.clock := clock
+    writer.reset := reset
+    writer.en := en
+    writer.stamp := stamp
+    writer.data.zip(columns).foreach { case (port, column) => port := column.value }
+  }
 }
 
 private class TableWriteHelper[T <: Record](tableName: String, hw: T, site: String)
@@ -332,17 +341,26 @@ object ChiselDB {
         reset: Reset
       )(implicit select: Property[_ <: ChoiceCase]): Unit = {
         if(!envInFPGA){
-          val cases = domain.harts.zipWithIndex.map { case (hart, idx) =>
-            (hart, () => new TableWriteHelper[T](s"${tableName}_${idx}", hw, site))
-          }
-          val writer = ParamModuleChoice(select.asInstanceOf[Property[ChoiceCase]], cases.head._2(), cases.tail)
           val cnt = RegInit(0.U(64.W))
           cnt := cnt + 1.U
-          writer.clock := clock
-          writer.reset := reset
-          writer.en := en
-          writer.stamp := cnt
-          writer.data := data
+          if (ChiselDB.isGSIM) {
+            GsimTableWriteHelper.log(data, en, cnt, clock, reset) { columns =>
+              val cases = domain.harts.zipWithIndex.map { case (hart, idx) =>
+                (hart, () => new GsimTableWriteHelper(s"${tableName}_${idx}", site, columns))
+              }
+              ParamModuleChoice(select.asInstanceOf[Property[ChoiceCase]], cases.head._2(), cases.tail)
+            }
+          } else {
+            val cases = domain.harts.zipWithIndex.map { case (hart, idx) =>
+              (hart, () => new TableWriteHelper[T](s"${tableName}_${idx}", hw, site))
+            }
+            val writer = ParamModuleChoice(select.asInstanceOf[Property[ChoiceCase]], cases.head._2(), cases.tail)
+            writer.clock := clock
+            writer.reset := reset
+            writer.en := en
+            writer.stamp := cnt
+            writer.data := data
+          }
         }
       }
 
